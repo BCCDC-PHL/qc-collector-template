@@ -13,6 +13,29 @@ from typing import Iterator, Optional
 import qc_collector.parsers as parsers
 
 
+def write_json_atomic(path: str, obj: object) -> None:
+    """
+    Write `obj` to `path` as JSON, atomically.
+
+    The data is written to a temporary file next to `path`, which is then renamed
+    over `path`. Readers (and later scans) will either see the complete old file,
+    the complete new file, or no file - never a partially-written one, even if the
+    process is killed mid-write.
+
+    :param path: Destination file path.
+    :type path: str
+    :param obj: JSON-serializable object to write.
+    :type obj: object
+    :return: None
+    :rtype: None
+    """
+    tmp_path = path + '.tmp'
+    with open(tmp_path, 'w') as f:
+        json.dump(obj, f, indent=2)
+        f.write('\n')
+    os.replace(tmp_path, path)
+
+
 def create_output_dirs(config: dict):
     """
     Create output directories if they don't exist.
@@ -42,8 +65,8 @@ def find_analysis_dirs(config: dict):
 
     :param config: Application config.
     :type config: dict[str, object]
-    :return: List of analysis directories.
-    :rtype: Iterator[dict]
+    :return: Analysis directories that are ready to collect.
+    :rtype: Iterator[dict[str, str]]
     """
     miseq_run_id_regex = "\\d{6}_M\\d{5}_\\d+_\\d{9}-[A-Z0-9]{5}"
     nextseq_run_id_regex = "\\d{6}_VH\\d{5}_\\d+_[A-Z0-9]{9}"
@@ -93,20 +116,19 @@ def find_analysis_dirs(config: dict):
         }
         
         if all(conditions_met):
-            logging.info(json.dumps({
+            logging.info({
                 "event_type": "analysis_directory_found",
                 "sequencing_run_id": run_id,
                 "analysis_directory_path": analysis_directory_path
-            }))
+            })
 
             yield analysis_dir
         else:
-            logging.debug(json.dumps({
+            logging.debug({
                 "event_type": "directory_skipped",
                 "analysis_directory_path": os.path.abspath(subdir.path),
                 "conditions_checked": conditions_checked
-            }))
-            yield None
+            })
 
 
 def find_runs(config):
@@ -118,7 +140,7 @@ def find_runs(config):
     :return: List of runs. Keys: ['run_id', 'sequencer_type']
     :rtype: list[dict[str, str]]
     """
-    logging.info(json.dumps({"event_type": "find_runs_start"}))
+    logging.info({"event_type": "find_runs_start"})
     runs = []
     all_analysis_dirs = sorted(list(os.listdir(config['analysis_by_run_dir'])))
     illumina_run_ids = filter(lambda x: re.match('\\d{6}_[VM]', x) != None, all_analysis_dirs)
@@ -144,29 +166,29 @@ def find_runs(config):
         }
         runs.append(run)
 
-    logging.info(json.dumps({
+    logging.info({
         "event_type": "find_runs_complete"
-    }))
+    })
 
     return runs
 
 
-def scan(config: dict[str, object]) -> Iterator[Optional[dict[str, str]]]:
+def scan(config: dict[str, object]) -> Iterator[dict[str, str]]:
     """
     Scanning involves looking for all existing runs and...
 
     :param config: Application config.
     :type config: dict[str, object]
-    :return: A run directory to analyze, or None
-    :rtype: Iterator[Optional[dict[str, object]]]
+    :return: Analysis directories to collect outputs from.
+    :rtype: Iterator[dict[str, str]]
     """
-    logging.info(json.dumps({"event_type": "scan_start"}))
+    logging.info({"event_type": "scan_start"})
     for analysis_dir in find_analysis_dirs(config):    
         yield analysis_dir
 
     
     
-def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, str]]):
+def collect_outputs(config: dict[str, object], analysis_dir: dict[str, str]):
     """
     Collect QC outputs for a specific analysis dir.
 
@@ -177,14 +199,6 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
     :return: 
     :rtype: 
     """
-    # Short-circuit if `analysis_dir` is None
-    if not analysis_dir:
-        logging.warning(json.dumps({
-            "event_type": "collect_outputs_skipped",
-            "analysis_dir": analysis_dir,
-        }))
-        return None
-    
     run_id = os.path.basename(analysis_dir['path'])
     
 
@@ -234,20 +248,18 @@ def collect_outputs(config: dict[str, object], analysis_dir: Optional[dict[str, 
         # Add any other QC metric collection you'd like
         
         
-        with open(library_qc_dst_file, 'w') as f:
-            json.dump(list(library_qc_by_library_id.values()), f, indent=2)
-            f.write('\n')
+        write_json_atomic(library_qc_dst_file, list(library_qc_by_library_id.values()))
 
-        logging.info(json.dumps({
+        logging.info({
             "event_type": "write_library_qc_complete",
             "run_id": run_id,
             "dst_file": library_qc_dst_file
-        }))
+        })
 
         
 
-    logging.info(json.dumps({
+    logging.info({
         "event_type": "collect_outputs_complete",
         "sequencing_run_id": run_id,
         "analysis_dir_path": analysis_dir['path']
-    }))
+    })

@@ -2,94 +2,180 @@
 
 import argparse
 import datetime
-import json
 import logging
 import os
-import time
+import signal
+import sys
+import threading
 
 import qc_collector.config
 import qc_collector.core as core
+from qc_collector.jsonl_logging import configure_logging
 
 DEFAULT_SCAN_INTERVAL_SECONDS = 3600.0
 
-def main():
+LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
+
+
+def install_signal_handlers() -> threading.Event:
+    """
+    Request a graceful shutdown on SIGINT (Ctrl-C) or SIGTERM.
+
+    The first signal sets the returned event. The collector checks it between
+    runs, and while sleeping between scans, so it never stops partway through
+    collecting outputs for a run. Once a shutdown has been requested, the default
+    handlers are restored, so a second signal stops the process immediately.
+
+    :return: Event that is set when a shutdown has been requested.
+    :rtype: threading.Event
+    """
+    stop = threading.Event()
+
+    def request_shutdown(signum, frame):
+        logging.info({"event_type": "shutdown_requested", "signal": signal.Signals(signum).name})
+        stop.set()
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+    signal.signal(signal.SIGINT, request_shutdown)
+    signal.signal(signal.SIGTERM, request_shutdown)
+
+    return stop
+
+
+def reload_config(config_path: str, previous: dict[str, object]) -> dict[str, object]:
+    """
+    Reload the config file. If it can't be loaded, log an error and keep using
+    the last valid config.
+
+    :param config_path: Path to the config file.
+    :type config_path: str
+    :param previous: The last config that was loaded successfully.
+    :type previous: dict[str, object]
+    :return: The newly-loaded config, or `previous` if loading failed.
+    :rtype: dict[str, object]
+    """
+    try:
+        config = qc_collector.config.load_config(config_path)
+    except Exception:
+        logging.exception({"event_type": "load_config_failed", "config_file": os.path.abspath(config_path)})
+        return previous
+
+    logging.info({"event_type": "config_loaded", "config_file": os.path.abspath(config_path)})
+
+    return config
+
+
+def get_scan_interval_seconds(config: dict[str, object]) -> float:
+    """
+    Get the scan interval from the config, falling back to the default if it is
+    missing or not a number.
+
+    :param config: Application config.
+    :type config: dict[str, object]
+    :return: Number of seconds to wait between scans.
+    :rtype: float
+    """
+    try:
+        return float(config.get('scan_interval_seconds', DEFAULT_SCAN_INTERVAL_SECONDS))
+    except (TypeError, ValueError):
+        logging.warning({
+            "event_type": "invalid_scan_interval",
+            "scan_interval_seconds": config['scan_interval_seconds'],
+            "default_scan_interval_seconds": DEFAULT_SCAN_INTERVAL_SECONDS,
+        })
+        return DEFAULT_SCAN_INTERVAL_SECONDS
+
+
+def run_scan(config_path: str, config: dict[str, object], stop: threading.Event) -> dict[str, object]:
+    """
+    Run one complete scan: write the runs file, then collect outputs for each
+    analysis dir that is ready.
+
+    A failure while collecting outputs for one run is logged and the scan moves
+    on to the next run. Any other failure propagates to the caller and ends this
+    scan.
+
+    :param config_path: Path to the config file, reloaded before each run.
+    :type config_path: str
+    :param config: Application config.
+    :type config: dict[str, object]
+    :param stop: Event that is set when a shutdown has been requested.
+    :type stop: threading.Event
+    :return: The most recently loaded config.
+    :rtype: dict[str, object]
+    """
+    scan_start_timestamp = datetime.datetime.now()
+
+    core.create_output_dirs(config)
+
+    runs = core.find_runs(config)
+    runs_output_file = os.path.join(config['output_dir'], 'sequencing_runs.json')
+    core.write_json_atomic(runs_output_file, runs)
+    logging.info({"event_type": "write_runs_file_complete", "runs_file": runs_output_file})
+
+    for analysis_dir in core.scan(config):
+        if stop.is_set():
+            logging.info({"event_type": "scan_interrupted"})
+            return config
+        # Reload before each run so that changes to the config (eg. newly-excluded
+        # runs) take effect without waiting for the next scan.
+        config = reload_config(config_path, config)
+        try:
+            core.collect_outputs(config, analysis_dir)
+        except Exception:
+            logging.exception({
+                "event_type": "collect_outputs_failed",
+                "analysis_dir_path": analysis_dir['path'],
+            })
+
+    scan_duration_seconds = (datetime.datetime.now() - scan_start_timestamp).total_seconds()
+    logging.info({"event_type": "scan_complete", "scan_duration_seconds": scan_duration_seconds})
+
+    return config
+
+
+def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument('-c', '--config')
-    parser.add_argument('--log-level')
+    parser.add_argument('-c', '--config', required=True)
+    parser.add_argument('--log-level', type=str.upper, choices=LOG_LEVELS, default='INFO')
     args = parser.parse_args()
 
-    config = {}
-    scan_interval = DEFAULT_SCAN_INTERVAL_SECONDS
+    configure_logging(getattr(logging, args.log_level))
+    logging.debug({"event_type": "debug_logging_enabled"})
+
+    # If the config can't be loaded at startup, there's nothing useful we can do.
+    try:
+        config = qc_collector.config.load_config(args.config)
+    except Exception:
+        logging.critical({"event_type": "load_config_failed", "config_file": os.path.abspath(args.config)}, exc_info=True)
+        return 1
+    logging.info({"event_type": "config_loaded", "config_file": os.path.abspath(args.config)})
+
+    stop = install_signal_handlers()
 
     try:
-        log_level = getattr(logging, args.log_level.upper())
-    except AttributeError as e:
-        log_level = logging.INFO
+        while True:
+            try:
+                config = run_scan(args.config, config, stop)
+            except Exception:
+                # Eg. the analysis or output dir is temporarily unavailable.
+                # Log it and try again on the next scan.
+                logging.exception({"event_type": "scan_failed"})
 
-    logging.basicConfig(
-        format='{"timestamp": "%(asctime)s.%(msecs)03d", "level": "%(levelname)s", "module": "%(module)s", "function_name": "%(funcName)s", "line_num": %(lineno)d, "message": %(message)s}',
-        datefmt='%Y-%m-%dT%H:%M:%S',
-        encoding='utf-8',
-        level=log_level,
-    )
-    logging.debug(json.dumps({"event_type": "debug_logging_enabled"}))
+            # Returns early (True) if a shutdown is requested while we're waiting.
+            if stop.wait(get_scan_interval_seconds(config)):
+                break
+            config = reload_config(args.config, config)
+    except KeyboardInterrupt:
+        # A second Ctrl-C after a shutdown was already requested.
+        logging.warning({"event_type": "shutdown_forced"}, exc_info=True)
+        return 130
 
-    quit_when_safe = False
+    logging.info({"event_type": "shutdown_complete"})
 
-    while(True):
-        if quit_when_safe:
-            exit(0)
-        try:
-            if args.config:
-                try:
-                    config = qc_collector.config.load_config(args.config)
-                    logging.info(json.dumps({"event_type": "config_loaded", "config_file": os.path.abspath(args.config)}))
-                except json.decoder.JSONDecodeError as e:
-                    # If we fail to load the config file, we continue on with the
-                    # last valid config that was loaded.
-                    logging.error(json.dumps({"event_type": "load_config_failed", "config_file": os.path.abspath(args.config)}))
+    return 0
 
-            core.create_output_dirs(config)
-
-            scan_start_timestamp = datetime.datetime.now()
-
-            runs = core.find_runs(config)
-            runs_output_file = os.path.join(config['output_dir'], 'sequencing_runs.json')
-            with open(runs_output_file, 'w') as f:
-                json.dump(runs, f, indent=2)
-                f.write('\n')
-
-            logging.info(json.dumps({"event_type": "write_runs_file_complete", "runs_file": runs_output_file}))
-
-            for run in core.scan(config):
-                if run is not None:
-                    try:
-                        config = qc_collector.config.load_config(args.config)
-                        logging.info(json.dumps({"event_type": "config_loaded", "config_file": os.path.abspath(args.config)}))
-                    except json.decoder.JSONDecodeError as e:
-                        logging.error(json.dumps({"event_type": "load_config_failed", "config_file": os.path.abspath(args.config)}))
-                    core.collect_outputs(config, run)
-                if quit_when_safe:
-                    exit(0)
-            scan_complete_timestamp = datetime.datetime.now()
-            scan_duration_delta = scan_complete_timestamp - scan_start_timestamp
-            scan_duration_seconds = scan_duration_delta.total_seconds()
-            logging.info(json.dumps({"event_type": "scan_complete", "scan_duration_seconds": scan_duration_seconds}))
-
-            if quit_when_safe:
-                exit(0)
-
-            if "scan_interval_seconds" in config:
-                try:
-                    config['scan_interval_seconds'] = float(str(config['scan_interval_seconds']))
-                except ValueError as e:
-                    config['scan_interval_seconds'] = DEFAULT_SCAN_INTERVAL_SECONDS
-            else:
-                    config['scan_interval_seconds'] = DEFAULT_SCAN_INTERVAL_SECONDS
-            time.sleep(config['scan_interval_seconds'])
-        except KeyboardInterrupt as e:
-            logging.info(json.dumps({"event_type": "quit_when_safe_enabled"}))
-            quit_when_safe = True
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
