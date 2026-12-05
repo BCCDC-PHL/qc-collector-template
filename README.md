@@ -98,7 +98,27 @@ The formatting of these log messages is important for compatibility with our [Ge
 2. It includes the keys: `timestamp`, `level`, `module`, `function_name`, `line_num`, `message`
 3. The value for the `message` key is a valid JSON-formatted object.
 
-Most of this should be taken care of by the existing logging formatting provided. See other logging statements in this codebase for examples of how to generate logging statements.
+This is taken care of by the `JsonLinesFormatter` in `qc_collector/jsonl_logging.py`. Pass a dict with an `event_type` key as the log message (don't call `json.dumps` yourself):
+
+```python
+logging.info({"event_type": "write_library_qc_complete", "run_id": run_id, "dst_file": dst_file})
+```
+
+Plain-string messages (eg. from third-party libraries) are wrapped as `{"event_type": "log_message", "text": "..."}`. Use `logging.exception({...})` inside an `except` block to include the traceback under the `exception` key.
+
+## Error handling
+
+Errors are handled at three boundaries in `qc_collector/__main__.py`, so the rest of the code doesn't need to be defensive:
+
+| Boundary | Behaviour |
+|---|---|
+| Startup | If the config can't be loaded, log a `CRITICAL` `load_config_failed` event and exit with status 1. |
+| Each scan | If a scan fails (eg. the analysis dir is unavailable), log `scan_failed` and retry on the next scan. |
+| Each run | If collecting outputs for one run fails, log `collect_outputs_failed` and move on to the next run. |
+
+Within `core.py` and `parsers.py`, let exceptions propagate rather than catching them, unless you can do something useful (eg. treat an empty field as `None`). Write output files with `core.write_json_atomic`, so an interrupted run never leaves a partially-written file behind.
+
+On `SIGINT` (Ctrl-C) or `SIGTERM`, the collector finishes the current run, then exits cleanly. A second signal stops it immediately.
 
 8. Edit the codebase to suit the needs of your project.
 
