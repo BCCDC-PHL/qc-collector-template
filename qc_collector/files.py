@@ -2,7 +2,7 @@ import json
 import os
 
 
-def write_json_atomic(path: str, obj: object) -> None:
+def write_json_atomic(path: os.PathLike, obj: object) -> None:
     """
     Write `obj` to `path` as JSON, atomically.
 
@@ -12,13 +12,13 @@ def write_json_atomic(path: str, obj: object) -> None:
     process is killed mid-write.
 
     :param path: Destination file path.
-    :type path: str
+    :type path: os.PathLike
     :param obj: JSON-serializable object to write.
     :type obj: object
     :return: None
     :rtype: None
     """
-    tmp_path = path + '.tmp'
+    tmp_path = f"{os.fspath(path)}.tmp"
     with open(tmp_path, 'w') as f:
         json.dump(obj, f, indent=2)
         f.write('\n')

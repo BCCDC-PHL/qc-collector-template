@@ -48,7 +48,7 @@ references in the codebase to match the change, including `packages` in `setup.p
 Create a conda environment that can be used for development of your tool. You should only need python & pip to get started.
 
 ```
-conda create -n <YOUR_PROJECT>-qc-collector python=3 pip
+conda create -n <YOUR_PROJECT>-qc-collector "python>=3.12" pip
 ```
 
 Activate the conda env:
@@ -84,14 +84,14 @@ Edit the `dev-config.json` file to point to the input & output locations you'd l
 ```
 
 By default, it keeps running and scans repeatedly, waiting `scan_interval_seconds` between scans. Add `--once` to run a single scan and then exit, which is
-convenient during development. (The exit status is 1 if the scan failed. Failures in individual runs are only logged.)
+convenient during development. (The exit status is 1 if the scan failed. Failures for individual sequencing runs are only logged.)
 
 You should see [JSON Lines-formatted](https://jsonlines.org/) logging output similar to:
 
 ```
 {"timestamp": "2025-06-02T16:05:20.315", "level": "INFO", "module": "__main__", "function_name": "main", "line_num": 166, "message": {"event_type": "config_loaded", "config_file": "/path/to/dev-config.json"}}
 {"timestamp": "2025-06-02T16:05:20.315", "level": "INFO", "module": "core", "function_name": "scan", "line_num": 45, "message": {"event_type": "scan_start"}}
-{"timestamp": "2025-06-02T16:05:20.318", "level": "INFO", "module": "core", "function_name": "write_runs_file", "line_num": 104, "message": {"event_type": "write_runs_file_complete", "runs_file": "test_output/sequencing_runs.json", "num_runs": 0}}
+{"timestamp": "2025-06-02T16:05:20.318", "level": "INFO", "module": "core", "function_name": "write_sequencing_runs_file", "line_num": 104, "message": {"event_type": "write_sequencing_runs_file_complete", "dst_file": "/path/to/test_output/sequencing_runs.json", "num_sequencing_runs": 0}}
 ```
 
 The formatting of these log messages is important for compatibility with our [Genomics Services Monitor](https://github.com/BCCDC-PHL/genomics-services-monitor). When adding logging to your project, please ensure that:
@@ -103,7 +103,7 @@ The formatting of these log messages is important for compatibility with our [Ge
 This is taken care of by the `JsonLinesFormatter` in `qc_collector/jsonl_logging.py`. Pass a dict with an `event_type` key as the log message (don't call `json.dumps` yourself):
 
 ```python
-logging.info({"event_type": "write_library_qc_complete", "sequencing_run_id": run_id, "dst_file": dst_file})
+logging.info({"event_type": "write_library_qc_complete", "sequencing_run_id": sequencing_run.sequencing_run_id, "dst_file": dst_file})
 ```
 
 Plain-string messages (eg. from third-party libraries) are wrapped as `{"event_type": "log_message", "text": "..."}`. Use `logging.exception({...})` inside an `except` block to include the traceback under a top-level `exception` key, alongside `message`.
@@ -114,13 +114,13 @@ Errors are handled at three boundaries in `qc_collector/__main__.py`, so the res
 
 | Boundary | Behaviour |
 |---|---|
-| Startup | If the config can't be loaded, or a required key is missing, log a `CRITICAL` `load_config_failed` event and exit with status 1. |
+| Startup | If the config can't be loaded, or a value is missing or invalid, log a `CRITICAL` `load_config_failed` event and exit with status 1. |
 | Each scan | If a scan fails (eg. the analysis dir is unavailable), log `scan_failed` and retry on the next scan. |
-| Each run | If collecting outputs for one run fails, log `collect_outputs_failed` and move on to the next run. |
+| Each sequencing run | If collecting outputs for one sequencing run fails, log `collect_outputs_failed` and move on to the next one. |
 
-Within `core.py` and `parsers.py`, let exceptions propagate rather than catching them, unless you can do something useful (eg. treat an empty field as `None`). Write output files with `files.write_json_atomic`, so an interrupted run never leaves a partially-written file behind.
+Within `core.py` and `parsers.py`, let exceptions propagate rather than catching them, unless you can do something useful (eg. treat an empty field as `None`). Write output files with `files.write_json_atomic`, so an interrupted collector never leaves a partially-written file behind.
 
-On `SIGINT` (Ctrl-C) or `SIGTERM`, the collector finishes the current run, then exits cleanly. A second signal stops it immediately.
+On `SIGINT` (Ctrl-C) or `SIGTERM`, the collector finishes the current sequencing run, then exits cleanly. A second signal stops it immediately.
 
 ## Log files
 
@@ -155,19 +155,29 @@ Rename the service file, and the names and paths in it, to match your project.
 
 8. Edit the codebase to suit the needs of your project.
 
+The main entities are defined in `model.py`:
+
+| Entity | Meaning |
+|---|---|
+| `Config` | The config. Fields without a default are required, and keys with no field are ignored |
+| `SequencingRun` | A sequencing run that's ready to collect, with an ID, an analysis directory and an instrument type |
+
+A sequencing run isn't the same thing as an analysis, which is one pipeline applied to one sequencing run. A sequencing run's
+`analysis_directory` may hold the outputs of several analyses. To avoid confusion, use "sequencing run" and "analysis" in your code, rather than "run" on its own.
+
 The places you're most likely to need to change are:
 
 | What | Where |
 |---|---|
-| Which runs are recognized | `RUN_ID_REGEX_BY_SEQUENCER_TYPE` in `run_ids.py` |
-| When a run is ready to collect | `scan` in `core.py` |
+| Which sequencing runs are recognized | `InstrumentType` in `model.py`, and `SEQUENCING_RUN_ID_REGEX_BY_INSTRUMENT_TYPE` in `instrument.py` |
+| When a sequencing run is ready to collect | `scan` in `core.py` |
 | Which metrics are collected | `collect_library_qc`, and the `add_*_metrics` functions that it calls, in `core.py` |
 | Additional output files | `create_output_dirs` and `collect_outputs` in `core.py` |
 | Additional file formats | `parsers.py` |
-| Additional required config | `REQUIRED_KEYS` in `config.py` |
+| Additional config | `Config` in `model.py` |
 
-An output file is only written once for each run, so delete it to have it re-generated. If a run has no metrics to collect, log a warning
-and don't write the file, so that the run is tried again on the next scan.
+An output file is only written once for each sequencing run, so delete it to have it re-generated. If a sequencing run has no metrics to collect, log a warning
+and don't write the file, so that it's tried again on the next scan.
 
 9. Run the tests
 

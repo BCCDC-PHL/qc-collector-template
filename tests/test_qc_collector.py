@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 
+from pathlib import Path
 from unittest import mock
 
 import qc_collector.__main__ as main
@@ -16,13 +17,15 @@ import qc_collector.core as core
 import qc_collector.parsers as parsers
 
 from qc_collector import jsonl_logging
+from qc_collector.instrument import determine_instrument_type, sequencing_run_id_sort_key
 from qc_collector.jsonl_logging import JsonLinesFormatter
-from qc_collector.run_ids import get_sequencer_type, run_id_sort_key
+from qc_collector.model import SequencingRun
 
-MISEQ_RUN_ID = '240101_M00123_0001_000000000-ABCDE'
-NEXTSEQ_RUN_ID = '240301_VH00123_1_AAAAAAAAA'
-I100_RUN_ID = '20240201_SH00123_0001_ASC2139476-SC3'
-NANOPORE_RUN_ID = '20240401_1200_X1_FAX12345_abcdef12'
+MISEQ_SEQUENCING_RUN_ID = '240101_M00123_0001_000000000-ABCDE'
+NEXTSEQ_SEQUENCING_RUN_ID = '240301_VH00123_1_AAAAAAAAA'
+I100_SEQUENCING_RUN_ID = '20240201_SH00123_0001_ASC2139476-SC3'
+GRIDION_SEQUENCING_RUN_ID = '20240401_1200_X1_FAX12345_abcdef12'
+PROMETHION_SEQUENCING_RUN_ID = '20240501_1200_P2S_00123-1_PAX12345_abcdef12'
 
 
 class CollectorTestCase(unittest.TestCase):
@@ -57,15 +60,15 @@ class CollectorTestCase(unittest.TestCase):
             **extra,
         }))
 
-    def add_run(self, run_id, complete=True, fastp='sample_id,total_bases_before_filtering\nS1,100\n', quast=None):
-        run_dir = os.path.join('analysis', run_id)
-        os.makedirs(os.path.join(self.dir, run_dir))
+    def add_sequencing_run(self, sequencing_run_id, complete=True, fastp='sample_id,total_bases_before_filtering\nS1,100\n', quast=None):
+        analysis_dir = os.path.join('analysis', sequencing_run_id)
+        os.makedirs(os.path.join(self.dir, analysis_dir))
         if complete:
-            self.write(os.path.join(run_dir, 'analysis_complete.json'), '{}')
+            self.write(os.path.join(analysis_dir, 'analysis_complete.json'), '{}')
         if fastp is not None:
-            self.write(os.path.join(run_dir, 'S1', 'S1_fastp.csv'), fastp)
+            self.write(os.path.join(analysis_dir, 'S1', 'S1_fastp.csv'), fastp)
         if quast is not None:
-            self.write(os.path.join(run_dir, 'S1', 'S1_quast.csv'), quast)
+            self.write(os.path.join(analysis_dir, 'S1', 'S1_quast.csv'), quast)
 
     def load_config(self):
         return qc_collector.config.load_config(self.config_path)
@@ -77,36 +80,44 @@ class CollectorTestCase(unittest.TestCase):
         with open(os.path.join(self.output_dir, *path)) as f:
             return json.load(f)
 
-    def library_qc_path(self, run_id):
-        return os.path.join(self.output_dir, 'library-qc', run_id + '_library_qc.json')
+    def library_qc_path(self, sequencing_run_id):
+        return os.path.join(self.output_dir, 'library-qc', sequencing_run_id + '_library_qc.json')
 
 
-class TestRunIds(unittest.TestCase):
-    def test_sequencer_types(self):
-        self.assertEqual('miseq', get_sequencer_type(MISEQ_RUN_ID))
-        self.assertEqual('nextseq', get_sequencer_type(NEXTSEQ_RUN_ID))
-        self.assertEqual('i100', get_sequencer_type(I100_RUN_ID))
-        self.assertEqual('nanopore', get_sequencer_type(NANOPORE_RUN_ID))
+class TestInstrument(unittest.TestCase):
+    # In date order
+    SEQUENCING_RUNS = [
+        (MISEQ_SEQUENCING_RUN_ID, 'miseq', 'illumina', 'miseq'),
+        (I100_SEQUENCING_RUN_ID, 'i100', 'illumina', 'i100'),
+        (NEXTSEQ_SEQUENCING_RUN_ID, 'nextseq', 'illumina', 'nextseq'),
+        (GRIDION_SEQUENCING_RUN_ID, 'gridion', 'nanopore', 'nanopore'),
+        (PROMETHION_SEQUENCING_RUN_ID, 'promethion', 'nanopore', 'nanopore'),
+    ]
 
-    def test_whole_run_id_must_match(self):
-        self.assertIsNone(get_sequencer_type(MISEQ_RUN_ID + '_old'))
-        self.assertIsNone(get_sequencer_type('reports'))
+    def test_determine_instrument_type(self):
+        for sequencing_run_id, instrument_type, platform, sequencer_type in self.SEQUENCING_RUNS:
+            sequencing_run = SequencingRun(sequencing_run_id, Path('/analysis'), determine_instrument_type(sequencing_run_id))
+            self.assertEqual(
+                (instrument_type, platform, sequencer_type),
+                (sequencing_run.instrument_type, sequencing_run.platform, sequencing_run.sequencer_type))
+
+    def test_whole_id_must_match(self):
+        self.assertIsNone(determine_instrument_type(MISEQ_SEQUENCING_RUN_ID + '_old'))
+        self.assertIsNone(determine_instrument_type('reports'))
 
     def test_sorts_by_date_across_formats(self):
-        run_ids = [NANOPORE_RUN_ID, I100_RUN_ID, NEXTSEQ_RUN_ID, MISEQ_RUN_ID]
-        self.assertEqual(
-            [MISEQ_RUN_ID, I100_RUN_ID, NEXTSEQ_RUN_ID, NANOPORE_RUN_ID],
-            sorted(run_ids, key=run_id_sort_key))
+        sequencing_run_ids = [sequencing_run[0] for sequencing_run in self.SEQUENCING_RUNS]
+        self.assertEqual(sequencing_run_ids, sorted(reversed(sequencing_run_ids), key=sequencing_run_id_sort_key))
 
 
 class TestConfig(CollectorTestCase):
     def test_excluded_runs(self):
         self.write('excluded_runs.csv', '# comment\n\n  # indented\nR1\nR2 # bad run\nR3,some reason\n')
-        self.assertEqual({'R1', 'R2', 'R3'}, self.load_config()['excluded_runs'])
+        self.assertEqual({'R1', 'R2', 'R3'}, self.load_config().excluded_sequencing_runs)
 
     def test_excluded_runs_list_is_optional(self):
         self.write_config({'excluded_runs_list': None})
-        self.assertEqual(set(), self.load_config()['excluded_runs'])
+        self.assertEqual(set(), self.load_config().excluded_sequencing_runs)
 
     def test_missing_required_key(self):
         self.write('config.json', '{"output_dir": "x"}')
@@ -118,21 +129,19 @@ class TestConfig(CollectorTestCase):
         with self.assertRaises(ValueError):
             self.load_config()
 
+    def test_scan_interval(self):
+        self.assertEqual(3600, self.load_config().scan_interval_seconds)
+        self.write_config({'scan_interval_seconds': '10', 'unknown_key': 1})
+        self.assertEqual(10, self.load_config().scan_interval_seconds)
+        for value in [0, -1, 'nan', 'inf', 1e12, 10 ** 400, None, 'soon', []]:
+            self.write_config({'scan_interval_seconds': value})
+            with self.subTest(value=value), self.assertRaises((ValueError, TypeError, OverflowError)):
+                self.load_config()
+
     def test_reload_keeps_previous_config_on_failure(self):
         previous = self.load_config()
         self.write('config.json', '{')
         self.assertIs(previous, main.reload_config(self.config_path, previous))
-
-
-class TestScanInterval(CollectorTestCase):
-    def test_valid(self):
-        self.assertEqual(10.0, main.get_scan_interval_seconds({'scan_interval_seconds': '10'}))
-        self.assertEqual(3600.0, main.get_scan_interval_seconds({}))
-
-    def test_invalid_values_fall_back_to_default(self):
-        for value in [0, -1, 'nan', 'inf', 1e12, 10 ** 400, None, 'soon', []]:
-            with self.subTest(value=value):
-                self.assertEqual(3600.0, main.get_scan_interval_seconds({'scan_interval_seconds': value}))
 
 
 class TestParsers(CollectorTestCase):
@@ -160,7 +169,7 @@ class TestFindLibraryId(unittest.TestCase):
 
 class TestRunScan(CollectorTestCase):
     def test_collects_library_qc(self):
-        self.add_run(MISEQ_RUN_ID, quast='assembly_id,total_length,num_contigs,assembly_N50\nS1_shovill,5000,3,2000\n')
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID, quast='assembly_id,total_length,num_contigs,assembly_N50\nS1_shovill,5000,3,2000\n')
         self.run_scan()
         self.assertEqual([{
             'library_id': 'S1',
@@ -168,55 +177,55 @@ class TestRunScan(CollectorTestCase):
             'assembly_length': 5000,
             'assembly_num_contigs': 3,
             'assembly_N50': 2000,
-        }], self.read_output('library-qc', MISEQ_RUN_ID + '_library_qc.json'))
+        }], self.read_output('library-qc', MISEQ_SEQUENCING_RUN_ID + '_library_qc.json'))
 
-    def test_runs_file_lists_completed_runs_in_date_order(self):
-        self.write('excluded_runs.csv', NANOPORE_RUN_ID)
-        self.add_run(NANOPORE_RUN_ID)
-        self.add_run(NEXTSEQ_RUN_ID)
-        self.add_run(I100_RUN_ID)
-        self.add_run(MISEQ_RUN_ID, complete=False)
+    def test_lists_completed_sequencing_runs_in_date_order(self):
+        self.write('excluded_runs.csv', GRIDION_SEQUENCING_RUN_ID)
+        self.add_sequencing_run(GRIDION_SEQUENCING_RUN_ID)
+        self.add_sequencing_run(NEXTSEQ_SEQUENCING_RUN_ID)
+        self.add_sequencing_run(I100_SEQUENCING_RUN_ID)
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID, complete=False)
         self.run_scan()
         self.assertEqual([
-            {'run_id': I100_RUN_ID, 'sequencer_type': 'i100'},
-            {'run_id': NEXTSEQ_RUN_ID, 'sequencer_type': 'nextseq'},
+            {'run_id': I100_SEQUENCING_RUN_ID, 'sequencer_type': 'i100'},
+            {'run_id': NEXTSEQ_SEQUENCING_RUN_ID, 'sequencer_type': 'nextseq'},
         ], self.read_output('sequencing_runs.json'))
 
     def test_missing_metrics_are_retried(self):
-        self.add_run(MISEQ_RUN_ID, fastp=None)
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID, fastp=None)
         self.run_scan()
-        self.assertFalse(os.path.exists(self.library_qc_path(MISEQ_RUN_ID)))
+        self.assertFalse(os.path.exists(self.library_qc_path(MISEQ_SEQUENCING_RUN_ID)))
 
-        self.write(f'analysis/{MISEQ_RUN_ID}/S1/S1_fastp.csv', 'sample_id,total_bases_before_filtering\nS1,100\n')
+        self.write(f'analysis/{MISEQ_SEQUENCING_RUN_ID}/S1/S1_fastp.csv', 'sample_id,total_bases_before_filtering\nS1,100\n')
         self.run_scan()
-        self.assertTrue(os.path.exists(self.library_qc_path(MISEQ_RUN_ID)))
+        self.assertTrue(os.path.exists(self.library_qc_path(MISEQ_SEQUENCING_RUN_ID)))
 
     def test_existing_output_is_not_regenerated(self):
-        self.add_run(MISEQ_RUN_ID)
-        self.write(f'output/library-qc/{MISEQ_RUN_ID}_library_qc.json', '[]')
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID)
+        self.write(f'output/library-qc/{MISEQ_SEQUENCING_RUN_ID}_library_qc.json', '[]')
         self.run_scan()
-        self.assertEqual([], self.read_output('library-qc', MISEQ_RUN_ID + '_library_qc.json'))
+        self.assertEqual([], self.read_output('library-qc', MISEQ_SEQUENCING_RUN_ID + '_library_qc.json'))
 
-    def test_failure_in_one_run_does_not_stop_the_scan(self):
-        self.add_run(MISEQ_RUN_ID, fastp='wrong_header\nS1\n')
-        self.add_run(NEXTSEQ_RUN_ID)
+    def test_failure_for_one_sequencing_run_does_not_stop_the_scan(self):
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID, fastp='wrong_header\nS1\n')
+        self.add_sequencing_run(NEXTSEQ_SEQUENCING_RUN_ID)
         self.run_scan()
-        self.assertFalse(os.path.exists(self.library_qc_path(MISEQ_RUN_ID)))
-        self.assertTrue(os.path.exists(self.library_qc_path(NEXTSEQ_RUN_ID)))
+        self.assertFalse(os.path.exists(self.library_qc_path(MISEQ_SEQUENCING_RUN_ID)))
+        self.assertTrue(os.path.exists(self.library_qc_path(NEXTSEQ_SEQUENCING_RUN_ID)))
 
-    def test_run_excluded_during_scan_is_not_collected(self):
-        self.add_run(MISEQ_RUN_ID)
-        self.add_run(NEXTSEQ_RUN_ID)
+    def test_sequencing_run_excluded_during_scan_is_not_collected(self):
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID)
+        self.add_sequencing_run(NEXTSEQ_SEQUENCING_RUN_ID)
         collect_outputs = core.collect_outputs
 
-        def collect_then_exclude(config, analysis_dir):
-            collect_outputs(config, analysis_dir)
-            self.write('excluded_runs.csv', NEXTSEQ_RUN_ID)
+        def collect_then_exclude(config, sequencing_run):
+            collect_outputs(config, sequencing_run)
+            self.write('excluded_runs.csv', NEXTSEQ_SEQUENCING_RUN_ID)
 
         with mock.patch.object(core, 'collect_outputs', collect_then_exclude):
             self.run_scan()
-        self.assertTrue(os.path.exists(self.library_qc_path(MISEQ_RUN_ID)))
-        self.assertFalse(os.path.exists(self.library_qc_path(NEXTSEQ_RUN_ID)))
+        self.assertTrue(os.path.exists(self.library_qc_path(MISEQ_SEQUENCING_RUN_ID)))
+        self.assertFalse(os.path.exists(self.library_qc_path(NEXTSEQ_SEQUENCING_RUN_ID)))
 
 
 class TestLogging(unittest.TestCase):
@@ -271,7 +280,7 @@ class TestCommandLine(CollectorTestCase):
         return [json.loads(line)['message']['event_type'] for line in result.stderr.splitlines()]
 
     def test_once(self):
-        self.add_run(MISEQ_RUN_ID)
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID)
         result = self.run_once()
         self.assertEqual(0, result.returncode)
         self.assertEqual('scan_complete', self.event_types(result)[-1])
