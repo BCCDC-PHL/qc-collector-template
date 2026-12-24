@@ -7,96 +7,97 @@ from typing import Iterable, Iterator, Optional
 import qc_collector.parsers as parsers
 
 from qc_collector.files import write_json_atomic
-from qc_collector.run_ids import get_sequencer_type, run_id_sort_key
+from qc_collector.instrument import determine_instrument_type, sequencing_run_id_sort_key
+from qc_collector.model import Config, SequencingRun
 
 
-def create_output_dirs(config: dict[str, object]) -> None:
+def create_output_dirs(config: Config) -> None:
     """
     Create output directories if they don't exist.
 
     :param config: Application config.
-    :type config: dict[str, object]
+    :type config: Config
     :return: None
     :rtype: None
     """
-    base_outdir = config['output_dir']
     output_dirs = [
-        base_outdir,
-        os.path.join(base_outdir, 'library-qc'),
+        config.output_dir,
+        config.output_dir / 'library-qc',
         # Add any other output dirs as needed
-        # os.path.join(base_outdir, 'another-output'),
+        # config.output_dir / 'another-output',
     ]
     for output_dir in output_dirs:
         os.makedirs(output_dir, exist_ok=True)
 
 
-def scan(config: dict[str, object]) -> Iterator[dict[str, str]]:
+def scan(config: Config) -> Iterator[SequencingRun]:
     """
-    Find all analysis directories with completed analyses, in date order.
+    Find all sequencing runs with completed analyses, in date order.
 
     :param config: Application config.
-    :type config: dict[str, object]
-    :return: Analysis directories that are ready to collect. Keys: ['run_id', 'path', 'sequencer_type']
-    :rtype: Iterator[dict[str, str]]
+    :type config: Config
+    :return: Sequencing runs that are ready to collect.
+    :rtype: Iterator[SequencingRun]
     """
     logging.info({"event_type": "scan_start"})
 
-    with os.scandir(config['analysis_by_run_dir']) as entries:
-        subdirs = sorted(entries, key=lambda entry: run_id_sort_key(entry.name))
+    with os.scandir(config.analysis_by_run_dir) as entries:
+        subdirs = sorted(entries, key=lambda entry: sequencing_run_id_sort_key(entry.name))
 
     for subdir in subdirs:
-        run_id = subdir.name
-        analysis_directory_path = os.path.abspath(subdir.path)
-        sequencer_type = get_sequencer_type(run_id)
+        sequencing_run_id = subdir.name
+        analysis_directory = config.analysis_by_run_dir / sequencing_run_id
+        instrument_type = determine_instrument_type(sequencing_run_id)
 
         # Adjust this path as necessary to match the file that your pipeline
         # (or the automation around it) writes when an analysis is complete.
-        analysis_complete_path = os.path.join(subdir.path, 'analysis_complete.json')
+        analysis_complete_path = analysis_directory / 'analysis_complete.json'
 
         conditions_checked = {
             "is_directory": subdir.is_dir(),
-            "matches_recognized_run_id_format": sequencer_type is not None,
-            "not_excluded": run_id not in config['excluded_runs'],
-            "ready_to_collect": os.path.exists(analysis_complete_path),
+            "matches_sequencing_run_id_format": instrument_type is not None,
+            "not_excluded": sequencing_run_id not in config.excluded_sequencing_runs,
+            "ready_to_collect": analysis_complete_path.exists(),
         }
 
         if all(conditions_checked.values()):
             logging.info({
                 "event_type": "analysis_directory_found",
-                "sequencing_run_id": run_id,
-                "analysis_directory_path": analysis_directory_path,
+                "sequencing_run_id": sequencing_run_id,
+                "analysis_directory_path": analysis_directory,
             })
-            yield {
-                "run_id": run_id,
-                "path": analysis_directory_path,
-                "sequencer_type": sequencer_type,
-            }
+            yield SequencingRun(
+                sequencing_run_id=sequencing_run_id,
+                analysis_directory=analysis_directory,
+                instrument_type=instrument_type,
+            )
         else:
             logging.debug({
                 "event_type": "directory_skipped",
-                "analysis_directory_path": analysis_directory_path,
+                "analysis_directory_path": analysis_directory,
                 "conditions_checked": conditions_checked,
             })
 
 
-def write_runs_file(config: dict[str, object], analysis_dirs: list[dict[str, str]]) -> None:
+def write_sequencing_runs_file(config: Config, sequencing_runs: list[SequencingRun]) -> None:
     """
-    Write the list of runs that the site offers.
+    Write the list of sequencing runs that the site offers.
 
     :param config: Application config.
-    :type config: dict[str, object]
-    :param analysis_dirs: Analysis dirs, as returned by `scan`.
-    :type analysis_dirs: list[dict[str, str]]
+    :type config: Config
+    :param sequencing_runs: Sequencing runs, as returned by `scan`.
+    :type sequencing_runs: list[SequencingRun]
     :return: None
     :rtype: None
     """
-    runs = [
-        {'run_id': analysis_dir['run_id'], 'sequencer_type': analysis_dir['sequencer_type']}
-        for analysis_dir in analysis_dirs
+    # Our QC sites expect these keys.
+    records = [
+        {'run_id': sequencing_run.sequencing_run_id, 'sequencer_type': sequencing_run.sequencer_type}
+        for sequencing_run in sequencing_runs
     ]
-    runs_output_file = os.path.join(config['output_dir'], 'sequencing_runs.json')
-    write_json_atomic(runs_output_file, runs)
-    logging.info({"event_type": "write_runs_file_complete", "runs_file": runs_output_file, "num_runs": len(runs)})
+    dst_file = config.output_dir / 'sequencing_runs.json'
+    write_json_atomic(dst_file, records)
+    logging.info({"event_type": "write_sequencing_runs_file_complete", "dst_file": dst_file, "num_sequencing_runs": len(records)})
 
 
 def find_library_id(assembly_id: str, library_ids: Iterable[str]) -> Optional[str]:
@@ -122,37 +123,38 @@ def find_library_id(assembly_id: str, library_ids: Iterable[str]) -> Optional[st
     return max(matches, key=len, default=None)
 
 
-def find_files(analysis_dir: dict[str, str], *pattern: str) -> list[str]:
+def find_files(sequencing_run: SequencingRun, *pattern: str) -> list[str]:
     """
-    Find files in an analysis dir.
+    Find files in a sequencing run's analysis directory.
 
-    :param analysis_dir: Analysis dir. Keys: ['run_id', 'path', 'sequencer_type']
-    :type analysis_dir: dict[str, str]
-    :param pattern: Path components of a glob pattern, relative to the analysis dir.
+    :param sequencing_run: The sequencing run.
+    :type sequencing_run: SequencingRun
+    :param pattern: Path components of a glob pattern, relative to the analysis directory.
     :type pattern: str
     :return: Sorted paths.
     :rtype: list[str]
     """
-    return sorted(glob.glob(os.path.join(glob.escape(analysis_dir['path']), *pattern)))
+    return sorted(glob.glob(os.path.join(glob.escape(str(sequencing_run.analysis_directory)), *pattern)))
 
 
-def add_fastp_metrics(library_qc_by_library_id: dict[str, dict], analysis_dir: dict[str, str]) -> None:
+def add_fastp_metrics(library_qc_by_library_id: dict[str, dict], sequencing_run: SequencingRun) -> None:
     """
     Add fastp metrics to `library_qc_by_library_id`, creating a record for each library.
 
     fastp is a raw sequence QC tool that we use in many pipelines. If you don't use
-    it in your analysis, replace this with whatever lists all of a run's libraries.
+    it in your analysis, replace this with whatever lists all of a
+    sequencing run's libraries.
 
     :param library_qc_by_library_id: Library QC records, by library ID. Modified in place.
     :type library_qc_by_library_id: dict[str, dict]
-    :param analysis_dir: Analysis dir. Keys: ['run_id', 'path', 'sequencer_type']
-    :type analysis_dir: dict[str, str]
+    :param sequencing_run: The sequencing run.
+    :type sequencing_run: SequencingRun
     :return: None
     :rtype: None
     """
     # You may need to adjust this glob, or add additional logic to check
     # for specific output directories.
-    for fastp_path in find_files(analysis_dir, '*', '*_fastp.csv'):
+    for fastp_path in find_files(sequencing_run, '*', '*_fastp.csv'):
         for fastp_record in parsers.parse_fastp(fastp_path):
             library_id = fastp_record['sample_id']
             library_qc = library_qc_by_library_id.setdefault(library_id, {'library_id': library_id})
@@ -160,7 +162,7 @@ def add_fastp_metrics(library_qc_by_library_id: dict[str, dict], analysis_dir: d
             # Add any other fastp metrics you want to collect
 
 
-def add_quast_metrics(library_qc_by_library_id: dict[str, dict], analysis_dir: dict[str, str]) -> None:
+def add_quast_metrics(library_qc_by_library_id: dict[str, dict], sequencing_run: SequencingRun) -> None:
     """
     Add QUAST metrics to the existing records in `library_qc_by_library_id`.
 
@@ -169,18 +171,18 @@ def add_quast_metrics(library_qc_by_library_id: dict[str, dict], analysis_dir: d
 
     :param library_qc_by_library_id: Library QC records, by library ID. Modified in place.
     :type library_qc_by_library_id: dict[str, dict]
-    :param analysis_dir: Analysis dir. Keys: ['run_id', 'path', 'sequencer_type']
-    :type analysis_dir: dict[str, str]
+    :param sequencing_run: The sequencing run.
+    :type sequencing_run: SequencingRun
     :return: None
     :rtype: None
     """
-    for quast_path in find_files(analysis_dir, '*', '*_quast.csv'):
+    for quast_path in find_files(sequencing_run, '*', '*_quast.csv'):
         for quast_record in parsers.parse_quast(quast_path):
             library_id = find_library_id(quast_record['assembly_id'], library_qc_by_library_id)
             if library_id is None:
                 logging.warning({
                     "event_type": "assembly_library_not_found",
-                    "sequencing_run_id": analysis_dir['run_id'],
+                    "sequencing_run_id": sequencing_run.sequencing_run_id,
                     "assembly_id": quast_record['assembly_id'],
                     "quast_path": quast_path,
                 })
@@ -191,64 +193,64 @@ def add_quast_metrics(library_qc_by_library_id: dict[str, dict], analysis_dir: d
             library_qc['assembly_N50'] = quast_record['assembly_N50']
 
 
-def collect_library_qc(config: dict[str, object], analysis_dir: dict[str, str]) -> None:
+def collect_library_qc(config: Config, sequencing_run: SequencingRun) -> None:
     """
-    Collect library QC metrics for a run.
+    Collect library QC metrics for a sequencing run.
 
-    If the library QC for the run already exists, we don't re-generate it.
+    If the library QC for the sequencing run already exists, we don't re-generate it.
     Remove the existing library QC from the output dir to trigger re-generation.
 
     :param config: Application config.
-    :type config: dict[str, object]
-    :param analysis_dir: Analysis dir. Keys: ['run_id', 'path', 'sequencer_type']
-    :type analysis_dir: dict[str, str]
+    :type config: Config
+    :param sequencing_run: The sequencing run.
+    :type sequencing_run: SequencingRun
     :return: None
     :rtype: None
     """
-    run_id = analysis_dir['run_id']
-    library_qc_dst_file = os.path.join(config['output_dir'], "library-qc", run_id + "_library_qc.json")
-    if os.path.exists(library_qc_dst_file):
+    sequencing_run_id = sequencing_run.sequencing_run_id
+    library_qc_dst_file = config.output_dir / 'library-qc' / f"{sequencing_run_id}_library_qc.json"
+    if library_qc_dst_file.exists():
         return
 
     library_qc_by_library_id = {}
-    add_fastp_metrics(library_qc_by_library_id, analysis_dir)
-    add_quast_metrics(library_qc_by_library_id, analysis_dir)
+    add_fastp_metrics(library_qc_by_library_id, sequencing_run)
+    add_quast_metrics(library_qc_by_library_id, sequencing_run)
     # Add any other QC metric collection you'd like
 
     if not library_qc_by_library_id:
-        # Don't write an empty file: it would stop us from collecting this run's
-        # metrics on a later scan, once they're available.
+        # Don't write an empty file: it would stop us from collecting this
+        # sequencing run's metrics on a later scan, once they're available.
         logging.warning({
             "event_type": "library_qc_not_found",
-            "sequencing_run_id": run_id,
-            "analysis_dir_path": analysis_dir['path'],
+            "sequencing_run_id": sequencing_run_id,
+            "analysis_directory_path": sequencing_run.analysis_directory,
         })
         return
 
     write_json_atomic(library_qc_dst_file, list(library_qc_by_library_id.values()))
     logging.info({
         "event_type": "write_library_qc_complete",
-        "sequencing_run_id": run_id,
+        "sequencing_run_id": sequencing_run_id,
         "dst_file": library_qc_dst_file,
     })
 
 
-def collect_outputs(config: dict[str, object], analysis_dir: dict[str, str]) -> None:
+def collect_outputs(config: Config, sequencing_run: SequencingRun) -> None:
     """
-    Collect QC outputs for a specific analysis dir.
+    Collect QC outputs for a sequencing run.
 
     :param config: Application config.
-    :type config: dict[str, object]
-    :param analysis_dir: Analysis dir. Keys: ['run_id', 'path', 'sequencer_type']
-    :type analysis_dir: dict[str, str]
+    :type config: Config
+    :param sequencing_run: The sequencing run.
+    :type sequencing_run: SequencingRun
     :return: None
     :rtype: None
     """
-    collect_library_qc(config, analysis_dir)
+    collect_library_qc(config, sequencing_run)
     # Add a function for each additional output file
 
     logging.info({
         "event_type": "collect_outputs_complete",
-        "sequencing_run_id": analysis_dir['run_id'],
-        "analysis_dir_path": analysis_dir['path'],
+        "sequencing_run_id": sequencing_run.sequencing_run_id,
+        "analysis_directory_path": sequencing_run.analysis_directory,
     })

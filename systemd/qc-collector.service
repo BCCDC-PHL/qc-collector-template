@@ -6,7 +6,7 @@ Description=Automated collection of quality control data
 [Service]
 # Run the collector directly from its conda environment, without a wrapper script,
 # so that systemd's stop signal goes to the collector alone and it can finish the
-# current run. %h is the user's home directory. Adjust the path to the environment
+# current sequencing run. %h is the user's home directory. Adjust the path to the environment
 # if necessary: `conda env list` shows where it is.
 ExecStart=%h/.conda/envs/qc-collector/bin/qc-collector \
     --config %h/.config/qc-collector/config.json \
@@ -14,7 +14,7 @@ ExecStart=%h/.conda/envs/qc-collector/bin/qc-collector \
 WorkingDirectory=%h
 Restart=on-failure
 RestartSec=60
-# How long the collector has to finish the current run before it's killed.
+# How long the collector has to finish the current sequencing run before it's killed.
 TimeoutStopSec=300
 
 [Install]
