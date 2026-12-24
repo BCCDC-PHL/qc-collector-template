@@ -191,6 +191,55 @@ class TestRunScan(CollectorTestCase):
             {'run_id': NEXTSEQ_SEQUENCING_RUN_ID, 'sequencer_type': 'nextseq'},
         ], self.read_output('sequencing_runs.json'))
 
+    def listed_sequencing_run_ids(self):
+        return [record['run_id'] for record in self.read_output('sequencing_runs.json')]
+
+    def test_collected_sequencing_runs_stay_listed(self):
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID)
+        self.add_sequencing_run(GRIDION_SEQUENCING_RUN_ID)
+        self.run_scan()
+        index = self.read_output('sequencing_runs.json')
+        self.assertEqual([
+            {'run_id': MISEQ_SEQUENCING_RUN_ID, 'sequencer_type': 'miseq'},
+            {'run_id': GRIDION_SEQUENCING_RUN_ID, 'sequencer_type': 'nanopore'},
+        ], index)
+
+        # Excluded, then no longer in the analysis directory
+        self.write('excluded_runs.csv', MISEQ_SEQUENCING_RUN_ID)
+        self.run_scan()
+        self.assertEqual(index, self.read_output('sequencing_runs.json'))
+        self.analysis_by_run_dir = os.path.join(self.dir, 'new-analysis')
+        os.makedirs(self.analysis_by_run_dir)
+        self.write_config({})
+        self.run_scan()
+        self.assertEqual(index, self.read_output('sequencing_runs.json'))
+
+    def test_sequencing_run_is_not_listed_without_collected_data(self):
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID, fastp=None)
+        self.add_sequencing_run(NEXTSEQ_SEQUENCING_RUN_ID)
+        self.write('output/library-qc/notes_library_qc.json', '[]')
+        self.run_scan()
+        self.assertEqual([NEXTSEQ_SEQUENCING_RUN_ID], self.listed_sequencing_run_ids())
+
+        self.write('excluded_runs.csv', NEXTSEQ_SEQUENCING_RUN_ID)
+        os.remove(self.library_qc_path(NEXTSEQ_SEQUENCING_RUN_ID))
+        self.run_scan()
+        self.assertEqual([], self.listed_sequencing_run_ids())
+
+    def test_index_includes_what_was_collected_before_an_interruption(self):
+        self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID)
+        self.add_sequencing_run(NEXTSEQ_SEQUENCING_RUN_ID)
+        stop = threading.Event()
+        collect_outputs = core.collect_outputs
+
+        def collect_then_stop(config, sequencing_run):
+            collect_outputs(config, sequencing_run)
+            stop.set()
+
+        with mock.patch.object(core, 'collect_outputs', collect_then_stop):
+            main.run_scan(self.config_path, self.load_config(), stop)
+        self.assertEqual([MISEQ_SEQUENCING_RUN_ID], self.listed_sequencing_run_ids())
+
     def test_missing_metrics_are_retried(self):
         self.add_sequencing_run(MISEQ_SEQUENCING_RUN_ID, fastp=None)
         self.run_scan()

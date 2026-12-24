@@ -67,8 +67,11 @@ def reload_config(config_path: str, previous: Config) -> Config:
 
 def run_scan(config_path: str, config: Config, stop: threading.Event) -> Config:
     """
-    Run one complete scan: write the list of sequencing runs, then collect outputs
-    for each one that is ready.
+    Run one complete scan: collect outputs for each sequencing run that is ready, and
+    write the index of all sequencing runs that have been collected.
+
+    The index is written before collecting too, so that sequencing runs whose data has been
+    deleted are dropped from the site without waiting for the scan.
 
     A failure while collecting outputs for one sequencing run is logged and the scan moves
     on to the next one. Any other failure propagates to the caller and ends this
@@ -87,11 +90,11 @@ def run_scan(config_path: str, config: Config, stop: threading.Event) -> Config:
 
     core.create_output_dirs(config)
 
-    sequencing_runs = list(core.scan(config))
-    core.write_sequencing_runs_file(config, sequencing_runs)
+    core.write_sequencing_runs_file(config)
 
-    for sequencing_run in sequencing_runs:
+    for sequencing_run in list(core.scan(config)):
         if stop.is_set():
+            core.write_sequencing_runs_file(config)
             logging.info({"event_type": "scan_interrupted"})
             return config
         # Reload before each sequencing run so that changes to the config (eg.
@@ -108,6 +111,8 @@ def run_scan(config_path: str, config: Config, stop: threading.Event) -> Config:
                 "sequencing_run_id": sequencing_run.sequencing_run_id,
                 "analysis_directory_path": sequencing_run.analysis_directory,
             })
+
+    core.write_sequencing_runs_file(config)
 
     scan_duration_seconds = (datetime.datetime.now() - scan_start_timestamp).total_seconds()
     logging.info({"event_type": "scan_complete", "scan_duration_seconds": scan_duration_seconds})
