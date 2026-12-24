@@ -122,6 +122,37 @@ Within `core.py` and `parsers.py`, let exceptions propagate rather than catching
 
 On `SIGINT` (Ctrl-C) or `SIGTERM`, the collector finishes the current run, then exits cleanly. A second signal stops it immediately.
 
+## Log files
+
+By default, logs are written to stderr. To write them to a file instead, use the `--log-file` flag:
+
+```
+qc-collector --config config.json --log-file logs/qc-collector.log.jsonl
+```
+
+The log file is appended to (not overwritten) when the tool is restarted, and it's rotated at midnight.
+Each rotated log is named with the date it covers (eg. `qc-collector.log.jsonl.2026-10-05`).
+The last 90 rotated logs are kept, and older ones are deleted. This can be changed with `--log-retention-days` (use `0` to keep all of them).
+
+## Running as a service
+
+[`systemd/qc-collector.service`](systemd/qc-collector.service) runs the collector as a systemd user service. Check the paths in it, then install and start it:
+
+```
+mkdir -p ~/.config/systemd/user
+cp systemd/qc-collector.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable qc-collector
+systemctl --user restart qc-collector
+```
+
+For the service to run while the user isn't logged in, lingering must be enabled for the user (`loginctl enable-linger`).
+
+If the service fails before it can write to its log file (eg. because of a wrong path), `systemctl --user status qc-collector` shows the exit status.
+Run the `ExecStart` command by hand to see the error.
+
+Rename the service file, and the names and paths in it, to match your project.
+
 8. Edit the codebase to suit the needs of your project.
 
 The places you're most likely to need to change are:

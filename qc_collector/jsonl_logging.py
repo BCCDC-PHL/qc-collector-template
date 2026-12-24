@@ -1,5 +1,9 @@
 import json
 import logging
+import logging.handlers
+import os
+
+from typing import Optional
 
 
 class JsonLinesFormatter(logging.Formatter):
@@ -37,16 +41,44 @@ class JsonLinesFormatter(logging.Formatter):
         return json.dumps(entry, default=str)
 
 
-def configure_logging(level: int = logging.INFO) -> None:
+def make_log_handler(log_file: Optional[str] = None, log_retention_days: int = 90) -> logging.Handler:
     """
-    Send JSON Lines-formatted logs to stderr.
+    Make the handler that log records are written to.
+
+    If a log file is given, logs are appended to it (so restarting doesn't overwrite
+    it), and it's rotated at midnight. Rotated logs are named with the date they
+    cover (eg. 'qc-collector.log.jsonl.2026-10-05').
+
+    :param log_file: Path to the log file. If None, log to stderr.
+    :type log_file: Optional[str]
+    :param log_retention_days: Number of rotated log files to keep. 0 keeps all of them.
+    :type log_retention_days: int
+    :return: The log handler.
+    :rtype: logging.Handler
+    """
+    if log_file is None:
+        return logging.StreamHandler()
+
+    os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
+
+    return logging.handlers.TimedRotatingFileHandler(
+        log_file, when='midnight', backupCount=log_retention_days, encoding='utf-8')
+
+
+def configure_logging(level: int = logging.INFO, log_file: Optional[str] = None, log_retention_days: int = 90) -> None:
+    """
+    Send JSON Lines-formatted logs to stderr, or to a file that's rotated daily.
 
     :param level: Minimum log level to emit.
     :type level: int
+    :param log_file: Path to the log file. If None, log to stderr.
+    :type log_file: Optional[str]
+    :param log_retention_days: Number of rotated log files to keep. 0 keeps all of them.
+    :type log_retention_days: int
     :return: None
     :rtype: None
     """
-    handler = logging.StreamHandler()
+    handler = make_log_handler(log_file, log_retention_days)
     handler.setFormatter(JsonLinesFormatter())
     logging.basicConfig(level=level, handlers=[handler], force=True)
     logging.captureWarnings(True)

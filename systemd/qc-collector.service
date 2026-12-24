@@ -1,0 +1,21 @@
+# systemd user service. See "Running as a service" in the README.
+# Replace 'qc-collector' with the name of your tool throughout, and rename this file to match.
+[Unit]
+Description=Automated collection of quality control data
+
+[Service]
+# Run the collector directly from its conda environment, without a wrapper script,
+# so that systemd's stop signal goes to the collector alone and it can finish the
+# current run. %h is the user's home directory. Adjust the path to the environment
+# if necessary: `conda env list` shows where it is.
+ExecStart=%h/.conda/envs/qc-collector/bin/qc-collector \
+    --config %h/.config/qc-collector/config.json \
+    --log-file %h/.local/state/qc-collector/logs/qc-collector.log.jsonl
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=60
+# How long the collector has to finish the current run before it's killed.
+TimeoutStopSec=300
+
+[Install]
+WantedBy=default.target

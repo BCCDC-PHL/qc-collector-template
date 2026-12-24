@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 from unittest import mock
@@ -14,6 +15,7 @@ import qc_collector.config
 import qc_collector.core as core
 import qc_collector.parsers as parsers
 
+from qc_collector import jsonl_logging
 from qc_collector.jsonl_logging import JsonLinesFormatter
 from qc_collector.run_ids import get_sequencer_type, run_id_sort_key
 
@@ -232,6 +234,31 @@ class TestLogging(unittest.TestCase):
 
     def test_string_messages_are_wrapped(self):
         self.assertEqual({'event_type': 'log_message', 'text': 'hello'}, self.format('hello')['message'])
+
+
+class TestLogFile(CollectorTestCase):
+    def test_log_file_is_appended_to_and_rotated(self):
+        log_file = os.path.join(self.dir, 'logs', 'collector.log.jsonl')
+        for _ in range(2):
+            handler = jsonl_logging.make_log_handler(log_file, 1)
+            handler.emit(logging.makeLogRecord({'msg': 'line'}))
+            handler.close()
+        with open(log_file) as f:
+            self.assertEqual('line\nline\n', f.read())
+
+        # A log that was last written on an earlier day is rotated, even if the
+        # collector wasn't running at midnight. Only one rotated log is kept.
+        two_days_ago = time.time() - 2 * 24 * 3600
+        os.utime(log_file, (two_days_ago, two_days_ago))
+        self.write('logs/collector.log.jsonl.2020-01-01', 'old')
+        handler = jsonl_logging.make_log_handler(log_file, 1)
+        handler.emit(logging.makeLogRecord({'msg': 'new'}))
+        handler.close()
+        with open(log_file) as f:
+            self.assertEqual('new\n', f.read())
+        rotated = [name for name in os.listdir(os.path.dirname(log_file)) if name != 'collector.log.jsonl']
+        self.assertEqual(1, len(rotated))
+        self.assertNotIn('collector.log.jsonl.2020-01-01', rotated)
 
 
 class TestCommandLine(CollectorTestCase):

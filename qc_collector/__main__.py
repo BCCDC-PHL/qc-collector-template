@@ -151,10 +151,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('-c', '--config', required=True)
     parser.add_argument('--log-level', type=str.upper, choices=LOG_LEVELS, default='INFO')
+    parser.add_argument('--log-file', help='Append logs to this file, rotated daily at midnight (default: log to stderr)')
+    parser.add_argument('--log-retention-days', type=int, default=90, help='Number of rotated log files to keep. 0 keeps all of them (default: 90)')
     parser.add_argument('--once', action='store_true', help='Run a single scan, then exit (status 1 if the scan failed)')
     args = parser.parse_args()
 
-    configure_logging(getattr(logging, args.log_level))
+    configure_logging(getattr(logging, args.log_level), args.log_file, args.log_retention_days)
     logging.debug({"event_type": "debug_logging_enabled"})
 
     # If the config can't be loaded at startup, there's nothing useful we can do.
