@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import logging
+import math
 import os
 import signal
 import sys
@@ -13,6 +14,7 @@ import qc_collector.core as core
 from qc_collector.jsonl_logging import configure_logging
 
 DEFAULT_SCAN_INTERVAL_SECONDS = 3600.0
+MAX_SCAN_INTERVAL_SECONDS = 365 * 24 * 3600.0
 
 LOG_LEVELS = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']
 
@@ -69,22 +71,30 @@ def reload_config(config_path: str, previous: dict[str, object]) -> dict[str, ob
 def get_scan_interval_seconds(config: dict[str, object]) -> float:
     """
     Get the scan interval from the config, falling back to the default if it is
-    missing or not a number.
+    missing or invalid (not a number, not positive, or too long to wait for).
 
     :param config: Application config.
     :type config: dict[str, object]
     :return: Number of seconds to wait between scans.
     :rtype: float
     """
+    configured_interval = config.get('scan_interval_seconds', DEFAULT_SCAN_INTERVAL_SECONDS)
     try:
-        return float(config.get('scan_interval_seconds', DEFAULT_SCAN_INTERVAL_SECONDS))
-    except (TypeError, ValueError):
-        logging.warning({
-            "event_type": "invalid_scan_interval",
-            "scan_interval_seconds": config['scan_interval_seconds'],
-            "default_scan_interval_seconds": DEFAULT_SCAN_INTERVAL_SECONDS,
-        })
-        return DEFAULT_SCAN_INTERVAL_SECONDS
+        scan_interval_seconds = float(configured_interval)
+    except (TypeError, ValueError, OverflowError):
+        scan_interval_seconds = math.nan
+
+    # Comparisons with NaN are always false.
+    if 0 < scan_interval_seconds <= MAX_SCAN_INTERVAL_SECONDS:
+        return scan_interval_seconds
+
+    logging.warning({
+        "event_type": "invalid_scan_interval",
+        "scan_interval_seconds": str(configured_interval),
+        "default_scan_interval_seconds": DEFAULT_SCAN_INTERVAL_SECONDS,
+    })
+
+    return DEFAULT_SCAN_INTERVAL_SECONDS
 
 
 def run_scan(config_path: str, config: dict[str, object], stop: threading.Event) -> dict[str, object]:
@@ -109,23 +119,25 @@ def run_scan(config_path: str, config: dict[str, object], stop: threading.Event)
 
     core.create_output_dirs(config)
 
-    runs = core.find_runs(config)
-    runs_output_file = os.path.join(config['output_dir'], 'sequencing_runs.json')
-    core.write_json_atomic(runs_output_file, runs)
-    logging.info({"event_type": "write_runs_file_complete", "runs_file": runs_output_file})
+    analysis_dirs = list(core.scan(config))
+    core.write_runs_file(config, analysis_dirs)
 
-    for analysis_dir in core.scan(config):
+    for analysis_dir in analysis_dirs:
         if stop.is_set():
             logging.info({"event_type": "scan_interrupted"})
             return config
         # Reload before each run so that changes to the config (eg. newly-excluded
         # runs) take effect without waiting for the next scan.
         config = reload_config(config_path, config)
+        if analysis_dir['run_id'] in config['excluded_runs']:
+            logging.info({"event_type": "run_excluded_during_scan", "sequencing_run_id": analysis_dir['run_id']})
+            continue
         try:
             core.collect_outputs(config, analysis_dir)
         except Exception:
             logging.exception({
                 "event_type": "collect_outputs_failed",
+                "sequencing_run_id": analysis_dir['run_id'],
                 "analysis_dir_path": analysis_dir['path'],
             })
 
@@ -139,6 +151,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('-c', '--config', required=True)
     parser.add_argument('--log-level', type=str.upper, choices=LOG_LEVELS, default='INFO')
+    parser.add_argument('--once', action='store_true', help='Run a single scan, then exit (status 1 if the scan failed)')
     args = parser.parse_args()
 
     configure_logging(getattr(logging, args.log_level))
@@ -156,12 +169,17 @@ def main() -> int:
 
     try:
         while True:
+            scan_failed = False
             try:
                 config = run_scan(args.config, config, stop)
             except Exception:
                 # Eg. the analysis or output dir is temporarily unavailable.
                 # Log it and try again on the next scan.
                 logging.exception({"event_type": "scan_failed"})
+                scan_failed = True
+
+            if args.once:
+                return 1 if scan_failed else 0
 
             # Returns early (True) if a shutdown is requested while we're waiting.
             if stop.wait(get_scan_interval_seconds(config)):

@@ -13,16 +13,13 @@ class JsonLinesFormatter(logging.Formatter):
     Plain-string messages (eg. from third-party libraries or the `warnings` module)
     are wrapped so that every line is still valid JSON. If the record carries
     exception info (eg. from `logging.exception(...)`), the formatted traceback is
-    added to the message under the `exception` key.
+    added to the log entry under a top-level `exception` key.
     """
     def format(self, record: logging.LogRecord) -> str:
         if isinstance(record.msg, dict):
-            message = dict(record.msg)
+            message = record.msg
         else:
             message = {"event_type": "log_message", "text": record.getMessage()}
-
-        if record.exc_info:
-            message["exception"] = self.formatException(record.exc_info)
 
         entry = {
             "timestamp": self.formatTime(record, "%Y-%m-%dT%H:%M:%S") + f".{int(record.msecs):03d}",
@@ -32,6 +29,8 @@ class JsonLinesFormatter(logging.Formatter):
             "line_num": record.lineno,
             "message": message,
         }
+        if record.exc_info:
+            entry["exception"] = self.formatException(record.exc_info)
 
         # `default=str` lets us log values like Path, set or datetime without
         # converting them at every call site.

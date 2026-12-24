@@ -1,10 +1,11 @@
-from setuptools import setup, find_namespace_packages
+from setuptools import setup, find_packages
 
 
 setup(
     name='qc-collector-template',
     version='0.1.0',
-    packages=find_namespace_packages(),
+    packages=find_packages(include=['qc_collector', 'qc_collector.*']),
+    python_requires='>=3.9',
     entry_points={
         "console_scripts": [
             "qc-collector = qc_collector.__main__:main",
