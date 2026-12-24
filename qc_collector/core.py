@@ -10,6 +10,8 @@ from qc_collector.files import write_json_atomic
 from qc_collector.instrument import determine_instrument_type, sequencing_run_id_sort_key
 from qc_collector.model import Config, SequencingRun
 
+LIBRARY_QC_SUFFIX = '_library_qc.json'
+
 
 def create_output_dirs(config: Config) -> None:
     """
@@ -79,22 +81,35 @@ def scan(config: Config) -> Iterator[SequencingRun]:
             })
 
 
-def write_sequencing_runs_file(config: Config, sequencing_runs: list[SequencingRun]) -> None:
+def write_sequencing_runs_file(config: Config) -> None:
     """
-    Write the list of sequencing runs that the site offers.
+    Write the index of sequencing runs that the site offers.
+
+    The index lists every sequencing run whose library QC has been collected. It's built from
+    the files in the output directory, and never from what `scan` finds. So a sequencing run stays on
+    the site once it's been collected, even if it's later excluded to keep scans quick, or its
+    analysis directory is moved or deleted.
+
+    Everything in the index can be determined from the sequencing run ID. If yours needs anything
+    else, write it to a small summary file when each sequencing run is collected, and build
+    the index from those.
 
     :param config: Application config.
     :type config: Config
-    :param sequencing_runs: Sequencing runs, as returned by `scan`.
-    :type sequencing_runs: list[SequencingRun]
     :return: None
     :rtype: None
     """
-    # Our QC sites expect these keys.
-    records = [
-        {'run_id': sequencing_run.sequencing_run_id, 'sequencer_type': sequencing_run.sequencer_type}
-        for sequencing_run in sequencing_runs
-    ]
+    records = []
+    for library_qc_path in (config.output_dir / 'library-qc').glob(f"*{LIBRARY_QC_SUFFIX}"):
+        sequencing_run_id = library_qc_path.name.removesuffix(LIBRARY_QC_SUFFIX)
+        instrument_type = determine_instrument_type(sequencing_run_id)
+        if instrument_type is None:
+            logging.warning({"event_type": "unrecognized_library_qc_file", "path": library_qc_path})
+            continue
+        # Our QC sites expect these keys.
+        records.append({'run_id': sequencing_run_id, 'sequencer_type': instrument_type.sequencer_type})
+    records.sort(key=lambda record: sequencing_run_id_sort_key(record['run_id']))
+
     dst_file = config.output_dir / 'sequencing_runs.json'
     write_json_atomic(dst_file, records)
     logging.info({"event_type": "write_sequencing_runs_file_complete", "dst_file": dst_file, "num_sequencing_runs": len(records)})
@@ -208,7 +223,7 @@ def collect_library_qc(config: Config, sequencing_run: SequencingRun) -> None:
     :rtype: None
     """
     sequencing_run_id = sequencing_run.sequencing_run_id
-    library_qc_dst_file = config.output_dir / 'library-qc' / f"{sequencing_run_id}_library_qc.json"
+    library_qc_dst_file = config.output_dir / 'library-qc' / f"{sequencing_run_id}{LIBRARY_QC_SUFFIX}"
     if library_qc_dst_file.exists():
         return
 

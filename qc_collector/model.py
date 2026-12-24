@@ -30,6 +30,16 @@ class InstrumentType(StrEnum):
             return SequencingPlatform.nanopore
         return SequencingPlatform.illumina
 
+    @property
+    def sequencer_type(self) -> str:
+        """
+        The `sequencer_type` that our QC sites expect: the instrument type for Illumina
+        instruments, or 'nanopore'.
+        """
+        if self.platform == SequencingPlatform.nanopore:
+            return str(self.platform)
+        return str(self)
+
 
 @dataclass
 class SequencingRun:
@@ -49,13 +59,7 @@ class SequencingRun:
 
     @property
     def sequencer_type(self) -> str:
-        """
-        The `sequencer_type` that our QC sites expect: the instrument type for Illumina
-        sequencing runs, or 'nanopore'.
-        """
-        if self.platform == SequencingPlatform.nanopore:
-            return str(self.platform)
-        return str(self.instrument_type)
+        return self.instrument_type.sequencer_type
 
 
 @dataclass(kw_only=True)

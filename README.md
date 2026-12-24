@@ -172,12 +172,18 @@ The places you're most likely to need to change are:
 | Which sequencing runs are recognized | `InstrumentType` in `model.py`, and `SEQUENCING_RUN_ID_REGEX_BY_INSTRUMENT_TYPE` in `instrument.py` |
 | When a sequencing run is ready to collect | `scan` in `core.py` |
 | Which metrics are collected | `collect_library_qc`, and the `add_*_metrics` functions that it calls, in `core.py` |
+| Which sequencing runs are in the index, and what it says about them | `write_sequencing_runs_file` in `core.py` |
 | Additional output files | `create_output_dirs` and `collect_outputs` in `core.py` |
 | Additional file formats | `parsers.py` |
 | Additional config | `Config` in `model.py` |
 
 An output file is only written once for each sequencing run, so delete it to have it re-generated. If a sequencing run has no metrics to collect, log a warning
 and don't write the file, so that it's tried again on the next scan.
+
+The index (`sequencing_runs.json`) is built from the library QC files in `output_dir`, not from what's found when scanning. So a sequencing run stays on the site once it's
+been collected, even if it's then added to `excluded_runs_list`, its analysis directory is moved or deleted, or `analysis_by_run_dir` is changed. To take a sequencing run
+off the site, add it to `excluded_runs_list`, then delete its files from `output_dir`. Keep it this way when you adapt the index: if it's built from
+the scan, then limiting which sequencing runs are scanned hides data that's already been collected.
 
 9. Run the tests
 
